@@ -97,6 +97,12 @@ elseif (GDAL_USE_QHULL)
   gdal_target_link_libraries(alg PRIVATE ${QHULL_LIBRARY})
 endif ()
 
+if (GDAL_USE_CUDA_DISPATCH)
+  target_sources(alg PRIVATE gdalwarpkernel_cuda.cpp)
+  target_compile_definitions(alg PRIVATE -DHAVE_CUDA_DISPATCH)
+  target_include_directories(alg PRIVATE ${PROJECT_SOURCE_DIR}/cuda)
+endif ()
+
 if (GDAL_ENABLE_ARM_NEON_OPTIMIZATIONS)
   target_compile_definitions(alg PRIVATE -DHAVE_SSE_AT_COMPILE_TIME -DUSE_NEON_OPTIMIZATIONS)
   target_sources(alg PRIVATE gdalgridsse.cpp)
