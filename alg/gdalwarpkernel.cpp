@@ -46,6 +46,10 @@
 #include "gdal_thread_pool.h"
 #include "gdalresamplingkernels.h"
 
+#ifdef HAVE_CUDA_DISPATCH
+#include "gdalwarpkernel_cuda.h"
+#endif
+
 // #define CHECK_SUM_WITH_GEOS
 #ifdef CHECK_SUM_WITH_GEOS
 #include "ogr_geometry.h"
@@ -1321,6 +1325,21 @@ CPLErr GDALWarpKernel::PerformWarp()
     const bool bNoMasksOrDstDensityOnly =
         papanBandSrcValid == nullptr && panUnifiedSrcValid == nullptr &&
         pafUnifiedSrcDensity == nullptr && panDstValid == nullptr;
+
+    /* -------------------------------------------------------------------- */
+    /*      CUDA GPU dispatch -- try GPU path for supported configurations.  */
+    /*      Falls back to CPU if CUDA is unavailable or fails.              */
+    /* -------------------------------------------------------------------- */
+#ifdef HAVE_CUDA_DISPATCH
+    if (bNoMasksOrDstDensityOnly && GWKCUDAIsAvailable(this))
+    {
+        CPLErr eResult = GWKCUDAPerformWarp(this);
+        if (eResult == CE_None)
+            return CE_None;
+        // Fall through to CPU path on failure
+        CPLDebug("WARP", "CUDA warp failed, using CPU fallback");
+    }
+#endif
 
     if (eWorkingDataType == GDT_UInt8 && eResample == GRA_NearestNeighbour &&
         bNoMasksOrDstDensityOnly)
