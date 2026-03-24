@@ -472,6 +472,11 @@ if (ENABLE_GNM)
   add_subdirectory(gnm)
 endif ()
 
+# CUDA GPU acceleration plugin (independent shared library)
+if (GDAL_BUILD_CUDA)
+  add_subdirectory(cuda)
+endif ()
+
 # Raster/Vector drivers (built-in and plugins)
 set(GDAL_RASTER_FORMAT_SOURCE_DIR "${PROJECT_SOURCE_DIR}/frmts")
 set(GDAL_VECTOR_FORMAT_SOURCE_DIR "${PROJECT_SOURCE_DIR}/ogr/ogrsf_frmts")
