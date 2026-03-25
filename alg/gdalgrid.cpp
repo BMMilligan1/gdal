@@ -42,6 +42,10 @@
 #include "gdalgrid_cuda.h"
 #endif
 
+#ifdef HAVE_MLX_DISPATCH
+#include "gdalgrid_mlx.h"
+#endif
+
 constexpr double TO_RADIANS = M_PI / 180.0;
 
 /************************************************************************/
@@ -3655,6 +3659,20 @@ CPLErr GDALGridContextProcess(GDALGridContext *psContext, double dfXMin,
             return CE_None;
         // Fall through to CPU path on failure
         CPLDebug("GDAL_GRID", "CUDA grid IDW failed, using CPU fallback");
+    }
+#endif
+
+#ifdef HAVE_MLX_DISPATCH
+    if (GDALGridMLXIsAvailable(psContext->eAlgorithm, psContext->poOptions,
+                                psContext->nPoints, nXSize, nYSize))
+    {
+        CPLErr eResult = GDALGridMLXPerformIDW(
+            psContext->poOptions, psContext->nPoints, psContext->padfX,
+            psContext->padfY, psContext->padfZ, dfXMin, dfYMin, dfDeltaX,
+            dfDeltaY, nXSize, nYSize, eType, pData, pfnProgress, pProgressArg);
+        if (eResult == CE_None)
+            return CE_None;
+        CPLDebug("GDAL_GRID", "MLX grid IDW failed, using CPU fallback");
     }
 #endif
 

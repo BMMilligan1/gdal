@@ -110,6 +110,10 @@
 #include "gdaldem_cuda.h"
 #endif
 
+#ifdef HAVE_MLX_DISPATCH
+#include "gdaldem_mlx.h"
+#endif
+
 #if defined(__x86_64__) || defined(_M_X64)
 #define HAVE_16_SSE_REG
 #include "emmintrin.h"
@@ -4144,8 +4148,8 @@ GDALDatasetH GDALDEMProcessing(const char *pszDest, GDALDatasetH hSrcDataset,
         /*  Float32 input with non-edge computation is supported.       */
         /*  Falls back to CPU if CUDA is unavailable or fails.          */
         /* ------------------------------------------------------------ */
-        bool bUsedCUDA = false;
-        CPL_IGNORE_RET_VAL(bUsedCUDA);
+        bool bUsedGPU = false;
+        CPL_IGNORE_RET_VAL(bUsedGPU);
 #ifdef HAVE_CUDA_DISPATCH
         if (GDALDEMCUDAIsAvailable(nXSize, nYSize) &&
             psOptions->eGradientAlg == GradientAlg::HORN &&
@@ -4186,7 +4190,7 @@ GDALDatasetH GDALDEMProcessing(const char *pszDest, GDALDatasetH hSrcDataset,
                     pfnProgress, pProgressData);
                 if (eResult == CE_None)
                 {
-                    bUsedCUDA = true;
+                    bUsedGPU = true;
                 }
                 else
                 {
@@ -4195,8 +4199,58 @@ GDALDatasetH GDALDEMProcessing(const char *pszDest, GDALDatasetH hSrcDataset,
                 }
             }
         }
-        if (!bUsedCUDA)
 #endif
+
+#ifdef HAVE_MLX_DISPATCH
+        if (!bUsedGPU && GDALDEMMLXIsAvailable(nXSize, nYSize) &&
+            psOptions->eGradientAlg == GradientAlg::HORN &&
+            !psOptions->bComputeAtEdges &&
+            (eUtilityMode == HILL_SHADE || eUtilityMode == SLOPE ||
+             eUtilityMode == ASPECT))
+        {
+            bool bMLXEligible =
+                (eUtilityMode != HILL_SHADE) ||
+                (!psOptions->bCombined && !psOptions->bIgor &&
+                 !psOptions->bMultiDirectional);
+
+            if (bMLXEligible)
+            {
+                GDALDEMMLXMode eMLXMode;
+                double dfCellSizeX =
+                    adfGeoTransform[1] * psOptions->xscale;
+                double dfCellSizeY =
+                    std::fabs(adfGeoTransform[5]) * psOptions->yscale;
+                int bAngleAsAzimuth = psOptions->bAngleAsAzimuth ? 1 : 0;
+                int nSlopeFormat =
+                    psOptions->bSlopeFormatUseDegrees ? 1 : 0;
+                float fDstNoData =
+                    static_cast<float>(dfDstNoDataValue);
+
+                if (eUtilityMode == HILL_SHADE)
+                    eMLXMode = GDALDEM_MLX_HILLSHADE;
+                else if (eUtilityMode == SLOPE)
+                    eMLXMode = GDALDEM_MLX_SLOPE;
+                else
+                    eMLXMode = GDALDEM_MLX_ASPECT;
+
+                CPLErr eResult = GDALDEMMLXProcess(
+                    hSrcBand, hDstBand, eMLXMode, dfCellSizeX, dfCellSizeY,
+                    psOptions->alt, psOptions->az, psOptions->z,
+                    bAngleAsAzimuth, nSlopeFormat, fDstNoData,
+                    pfnProgress, pProgressData);
+                if (eResult == CE_None)
+                {
+                    bUsedGPU = true;
+                }
+                else
+                {
+                    CPLDebug("GDALDEM",
+                             "MLX DEM failed, using CPU fallback");
+                }
+            }
+        }
+#endif
+        if (!bUsedGPU)
         {
         if (eSrcDT == GDT_UInt8 || eSrcDT == GDT_Int16 || eSrcDT == GDT_UInt16)
         {

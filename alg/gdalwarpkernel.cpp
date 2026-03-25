@@ -50,6 +50,10 @@
 #include "gdalwarpkernel_cuda.h"
 #endif
 
+#ifdef HAVE_MLX_DISPATCH
+#include "gdalwarpkernel_mlx.h"
+#endif
+
 // #define CHECK_SUM_WITH_GEOS
 #ifdef CHECK_SUM_WITH_GEOS
 #include "ogr_geometry.h"
@@ -1338,6 +1342,16 @@ CPLErr GDALWarpKernel::PerformWarp()
             return CE_None;
         // Fall through to CPU path on failure
         CPLDebug("WARP", "CUDA warp failed, using CPU fallback");
+    }
+#endif
+
+#ifdef HAVE_MLX_DISPATCH
+    if (bNoMasksOrDstDensityOnly && GWKMLXIsAvailable(this))
+    {
+        CPLErr eResult = GWKMLXPerformWarp(this);
+        if (eResult == CE_None)
+            return CE_None;
+        CPLDebug("WARP", "MLX warp failed, using CPU fallback");
     }
 #endif
 

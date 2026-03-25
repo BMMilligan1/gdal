@@ -46,6 +46,12 @@ if (GDAL_BUILD_CUDA)
   set(GDAL_USE_CUDA_DISPATCH ON)
 endif ()
 
+option(GDAL_BUILD_MLX "Build the MLX GPU acceleration plugin (libgdal_mlx)" OFF)
+option(GDAL_USE_MLX_DISPATCH "Enable MLX dispatch in warp, grid IDW, and DEM processing (requires libgdal_mlx at runtime)" OFF)
+if (GDAL_BUILD_MLX)
+  set(GDAL_USE_MLX_DISPATCH ON)
+endif ()
+
 option(USE_PRECOMPILED_HEADERS "Use precompiled headers (does not work with MSVC)" OFF)
 if (USE_PRECOMPILED_HEADERS AND MSVC)
   message(FATAL_ERROR "USE_PRECOMPILED_HEADERS=ON does not currently work with Visual Studio C++ compiler")

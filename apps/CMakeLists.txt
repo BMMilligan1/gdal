@@ -174,6 +174,11 @@ if (GDAL_USE_CUDA_DISPATCH)
   target_include_directories(appslib PRIVATE ${PROJECT_SOURCE_DIR}/alg ${PROJECT_SOURCE_DIR}/cuda)
 endif ()
 
+if (GDAL_USE_MLX_DISPATCH)
+  target_compile_definitions(appslib PRIVATE -DHAVE_MLX_DISPATCH)
+  target_include_directories(appslib PRIVATE ${PROJECT_SOURCE_DIR}/alg ${PROJECT_SOURCE_DIR}/mlx)
+endif ()
+
 if (NOT BUILD_SHARED_LIBS)
   target_compile_definitions(appslib PRIVATE STATIC_BUILD)
 endif()

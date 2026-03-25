@@ -103,6 +103,12 @@ if (GDAL_USE_CUDA_DISPATCH)
   target_include_directories(alg PRIVATE ${PROJECT_SOURCE_DIR}/cuda)
 endif ()
 
+if (GDAL_USE_MLX_DISPATCH)
+  target_sources(alg PRIVATE gdalwarpkernel_mlx.cpp gdalgrid_mlx.cpp gdaldem_mlx.cpp)
+  target_compile_definitions(alg PRIVATE -DHAVE_MLX_DISPATCH)
+  target_include_directories(alg PRIVATE ${PROJECT_SOURCE_DIR}/mlx)
+endif ()
+
 if (GDAL_ENABLE_ARM_NEON_OPTIMIZATIONS)
   target_compile_definitions(alg PRIVATE -DHAVE_SSE_AT_COMPILE_TIME -DUSE_NEON_OPTIMIZATIONS)
   target_sources(alg PRIVATE gdalgridsse.cpp)
