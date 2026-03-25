@@ -47,6 +47,21 @@ int GDALCUDAMemcpyDtoH(void *dst, const void *src, size_t nBytes);
 /** Synchronize device. Returns 0 on success. */
 int GDALCUDADeviceSynchronize(void);
 
+/* ---- CUDA stream helpers (gdal_cuda_device.cpp) ---- */
+
+/** Create a CUDA stream.  Returns NULL on failure. */
+void *GDALCUDAStreamCreate(void);
+/** Destroy a CUDA stream. */
+void GDALCUDAStreamDestroy(void *stream);
+/** Synchronize a CUDA stream. Returns 0 on success. */
+int GDALCUDAStreamSynchronize(void *stream);
+/** Async host → device copy on the given stream. Returns 0 on success. */
+int GDALCUDAMemcpyHtoDAsync(void *dst, const void *src, size_t nBytes,
+                             void *stream);
+/** Async device → host copy on the given stream. Returns 0 on success. */
+int GDALCUDAMemcpyDtoHAsync(void *dst, const void *src, size_t nBytes,
+                             void *stream);
+
 /* ---- Warp via NPP (gdal_cuda_warp.cpp) ---- */
 
 int GDALCUDAWarpResampleImpl(const GDALCUDAWarpParams *pParams);

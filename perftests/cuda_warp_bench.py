@@ -14,6 +14,7 @@
 # Output: CSV-formatted timing results to stdout.
 
 import csv
+import statistics
 import sys
 import time
 
@@ -48,10 +49,57 @@ def create_test_raster(xsize, ysize, dtype=gdal.GDT_Byte, nbands=1):
     return ds
 
 
-def bench_warp(src_ds, resample_alg, use_cuda, n_iter=3):
-    """Benchmark a warp operation, return median time in seconds."""
+def verify_gpu_path(src_ds, resample_alg):
+    """Verify that the GPU path is actually taken by checking debug messages."""
     dst_srs = osr.SpatialReference()
     dst_srs.ImportFromEPSG(4326)
+
+    debug_msgs = []
+
+    def _handler(eErrClass, eErrNum, pszMsg):
+        debug_msgs.append(pszMsg)
+
+    gdal.SetConfigOption("GDAL_USE_CUDA", "YES")
+    gdal.SetConfigOption("CPL_DEBUG", "ON")
+    gdal.PushErrorHandler(_handler)
+
+    dst_ds = gdal.Warp(
+        "",
+        src_ds,
+        format="MEM",
+        dstSRS=dst_srs,
+        resampleAlg=resample_alg,
+        width=src_ds.RasterXSize,
+        height=src_ds.RasterYSize,
+    )
+
+    gdal.PopErrorHandler()
+    gdal.SetConfigOption("GDAL_USE_CUDA", None)
+    gdal.SetConfigOption("CPL_DEBUG", None)
+    del dst_ds
+
+    cuda_msgs = [m for m in debug_msgs if "WARP_CUDA" in m]
+    return len(cuda_msgs) > 0
+
+
+def bench_warp(src_ds, resample_alg, use_cuda, n_iter=7):
+    """Benchmark a warp operation, return (median, stddev) in seconds."""
+    dst_srs = osr.SpatialReference()
+    dst_srs.ImportFromEPSG(4326)
+
+    # Warm-up iteration (not timed) -- excludes CUDA context init overhead
+    gdal.SetConfigOption("GDAL_USE_CUDA", "YES" if use_cuda else "NO")
+    warmup_ds = gdal.Warp(
+        "",
+        src_ds,
+        format="MEM",
+        dstSRS=dst_srs,
+        resampleAlg=resample_alg,
+        width=src_ds.RasterXSize,
+        height=src_ds.RasterYSize,
+    )
+    del warmup_ds
+    gdal.SetConfigOption("GDAL_USE_CUDA", None)
 
     times = []
     for _ in range(n_iter):
@@ -74,13 +122,20 @@ def bench_warp(src_ds, resample_alg, use_cuda, n_iter=3):
 
         gdal.SetConfigOption("GDAL_USE_CUDA", None)
 
-    return sorted(times)[len(times) // 2]  # Median
+    median = statistics.median(times)
+    stdev = statistics.stdev(times) if len(times) > 1 else 0.0
+    return median, stdev
 
 
 def main():
+    n_iter = 7
+
     writer = csv.writer(sys.stdout)
     writer.writerow([
-        "size", "dtype", "bands", "resample", "cpu_sec", "gpu_sec", "speedup"
+        "size", "dtype", "bands", "resample",
+        "cpu_median_sec", "cpu_stddev_sec",
+        "gpu_median_sec", "gpu_stddev_sec",
+        "speedup", "gpu_verified"
     ])
 
     configs = [
@@ -108,14 +163,25 @@ def main():
 
         src_ds = create_test_raster(xsize, ysize, dtype, nbands)
 
-        cpu_time = bench_warp(src_ds, resample_alg, use_cuda=False)
-        gpu_time = bench_warp(src_ds, resample_alg, use_cuda=True)
+        # Verify GPU path is actually used before benchmarking
+        gpu_verified = verify_gpu_path(src_ds, resample_alg)
+        if not gpu_verified:
+            print(f"#   WARNING: GPU path not verified for this config!",
+                  file=sys.stderr)
 
-        speedup = cpu_time / gpu_time if gpu_time > 0 else float("inf")
+        cpu_median, cpu_stdev = bench_warp(
+            src_ds, resample_alg, use_cuda=False, n_iter=n_iter)
+        gpu_median, gpu_stdev = bench_warp(
+            src_ds, resample_alg, use_cuda=True, n_iter=n_iter)
+
+        speedup = cpu_median / gpu_median if gpu_median > 0 else float("inf")
 
         writer.writerow([
             size_str, dtype_name, nbands, alg_name,
-            f"{cpu_time:.4f}", f"{gpu_time:.4f}", f"{speedup:.2f}x"
+            f"{cpu_median:.4f}", f"{cpu_stdev:.4f}",
+            f"{gpu_median:.4f}", f"{gpu_stdev:.4f}",
+            f"{speedup:.2f}x",
+            "YES" if gpu_verified else "NO"
         ])
         sys.stdout.flush()
 

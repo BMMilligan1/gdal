@@ -169,6 +169,11 @@ if (GDAL_ENABLE_ARM_NEON_OPTIMIZATIONS)
   target_compile_definitions(appslib PRIVATE -DUSE_NEON_OPTIMIZATIONS)
 endif()
 
+if (GDAL_USE_CUDA_DISPATCH)
+  target_compile_definitions(appslib PRIVATE -DHAVE_CUDA_DISPATCH)
+  target_include_directories(appslib PRIVATE ${PROJECT_SOURCE_DIR}/alg ${PROJECT_SOURCE_DIR}/cuda)
+endif ()
+
 if (NOT BUILD_SHARED_LIBS)
   target_compile_definitions(appslib PRIVATE STATIC_BUILD)
 endif()

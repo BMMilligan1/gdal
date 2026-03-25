@@ -24,8 +24,10 @@
 // The C ABI header -- no CUDA dependency
 #include "../cuda/gdal_cuda_api.h"
 
+#include <cmath>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <vector>
 
 /* -------------------------------------------------------------------- */
@@ -183,7 +185,8 @@ bool GWKCUDAIsAvailable(const GDALWarpKernel *poWK)
     // Minimum pixel threshold
     const int nMinPixels = atoi(
         CPLGetConfigOption("GDAL_CUDA_MIN_PIXELS", "65536")); // 256x256
-    const int nDstPixels = poWK->nDstXSize * poWK->nDstYSize;
+    const int64_t nDstPixels =
+        static_cast<int64_t>(poWK->nDstXSize) * poWK->nDstYSize;
     if (nDstPixels < nMinPixels)
         return false;
 
@@ -197,6 +200,13 @@ bool GWKCUDAIsAvailable(const GDALWarpKernel *poWK)
 
 CPLErr GWKCUDAPerformWarp(GDALWarpKernel *poWK)
 {
+    if (!g_pfnWarp)
+    {
+        CPLError(CE_Failure, CPLE_AppDefined,
+                 "CUDA warp function not loaded");
+        return CE_Failure;
+    }
+
     CPLDebug("WARP_CUDA",
              "GPU warp: %dx%d src, %dx%d dst, %d bands, resample=%d",
              poWK->nSrcXSize, poWK->nSrcYSize, poWK->nDstXSize,
@@ -209,15 +219,36 @@ CPLErr GWKCUDAPerformWarp(GDALWarpKernel *poWK)
     /* ----------------------------------------------------------------- */
     /*  Step 1: Pre-compute coordinate maps on CPU via pfnTransformer    */
     /* ----------------------------------------------------------------- */
-    std::vector<float> adfMapX(nDstPixels);
-    std::vector<float> adfMapY(nDstPixels);
-    std::vector<int> anSuccess(nDstPixels);
+    std::vector<float> adfMapX;
+    std::vector<float> adfMapY;
+    std::vector<int> anSuccess;
+    std::vector<double> adfX;
+    std::vector<double> adfY;
+    std::vector<double> adfZ;
+    std::vector<int> abSuccess;
 
-    // Temporary double-precision arrays for the transformer
-    std::vector<double> adfX(nDstXSize);
-    std::vector<double> adfY(nDstXSize);
-    std::vector<double> adfZ(nDstXSize, 0.0);
-    std::vector<int> abSuccess(nDstXSize);
+    try
+    {
+        adfMapX.resize(nDstPixels);
+        adfMapY.resize(nDstPixels);
+        anSuccess.resize(nDstPixels);
+        adfX.resize(nDstXSize);
+        adfY.resize(nDstXSize);
+        adfZ.resize(nDstXSize, 0.0);
+        abSuccess.resize(nDstXSize);
+    }
+    catch (const std::bad_alloc &)
+    {
+        CPLError(CE_Warning, CPLE_OutOfMemory,
+                 "Cannot allocate coordinate maps for CUDA warp");
+        return CE_Failure;
+    }
+
+    // SRC_COORD_PRECISION support (matching CPU path)
+    const double dfSrcCoordPrecision = CPLAtof(CSLFetchNameValueDef(
+        poWK->papszWarpOptions, "SRC_COORD_PRECISION", "0"));
+    const double dfErrorThreshold = CPLAtof(CSLFetchNameValueDef(
+        poWK->papszWarpOptions, "ERROR_THRESHOLD", "0"));
 
     for (int iDstY = 0; iDstY < nDstYSize; iDstY++)
     {
@@ -234,29 +265,121 @@ CPLErr GWKCUDAPerformWarp(GDALWarpKernel *poWK)
                              adfX.data(), adfY.data(), adfZ.data(),
                              abSuccess.data());
 
-        // Store results in float coordinate maps (relative to source buffer)
-        const size_t nRowOff = static_cast<size_t>(iDstY) * nDstXSize;
-        for (int iDstX = 0; iDstX < nDstXSize; iDstX++)
+        // Apply SRC_COORD_PRECISION rounding if configured (matching CPU path)
+        if (dfSrcCoordPrecision > 0.0)
         {
-            if (abSuccess[iDstX])
+            double dfPct = 0.8;
+            if (dfErrorThreshold > 0 &&
+                dfSrcCoordPrecision / dfErrorThreshold >= 10.0)
             {
-                const double dfSrcX = adfX[iDstX] - poWK->nSrcXOff;
-                const double dfSrcY = adfY[iDstX] - poWK->nSrcYOff;
+                dfPct =
+                    1.0 - 2 * 1.0 / (dfSrcCoordPrecision / dfErrorThreshold);
+            }
+            const double dfExactTransformThreshold =
+                0.5 * dfPct * dfSrcCoordPrecision;
 
-                // Bounds check
-                if (dfSrcX >= 0 && dfSrcX < poWK->nSrcXSize && dfSrcY >= 0 &&
-                    dfSrcY < poWK->nSrcYSize)
+            for (int iDstX = 0; iDstX < nDstXSize; iDstX++)
+            {
+                if (!abSuccess[iDstX])
+                    continue;
+                const double dfXRounded =
+                    floor(adfX[iDstX] / dfSrcCoordPrecision + 0.5) *
+                    dfSrcCoordPrecision;
+                const double dfYRounded =
+                    floor(adfY[iDstX] / dfSrcCoordPrecision + 0.5) *
+                    dfSrcCoordPrecision;
+                if (fabs(dfXRounded - adfX[iDstX]) >
+                        dfExactTransformThreshold ||
+                    fabs(dfYRounded - adfY[iDstX]) >
+                        dfExactTransformThreshold)
                 {
-                    adfMapX[nRowOff + iDstX] = static_cast<float>(dfSrcX);
-                    adfMapY[nRowOff + iDstX] = static_cast<float>(dfSrcY);
-                    anSuccess[nRowOff + iDstX] = 1;
+                    // Re-transform this single pixel for precision
+                    double dfExactX = iDstX + 0.5 + poWK->nDstXOff;
+                    double dfExactY = iDstY + 0.5 + poWK->nDstYOff;
+                    double dfExactZ = 0.0;
+                    int nExactSuccess = 0;
+                    poWK->pfnTransformer(poWK->pTransformerArg, TRUE, 1,
+                                         &dfExactX, &dfExactY, &dfExactZ,
+                                         &nExactSuccess);
+                    if (nExactSuccess)
+                    {
+                        adfX[iDstX] =
+                            floor(dfExactX / dfSrcCoordPrecision + 0.5) *
+                            dfSrcCoordPrecision;
+                        adfY[iDstX] =
+                            floor(dfExactY / dfSrcCoordPrecision + 0.5) *
+                            dfSrcCoordPrecision;
+                    }
                 }
                 else
                 {
-                    adfMapX[nRowOff + iDstX] = -1.0f;
-                    adfMapY[nRowOff + iDstX] = -1.0f;
-                    anSuccess[nRowOff + iDstX] = 0;
+                    adfX[iDstX] = dfXRounded;
+                    adfY[iDstX] = dfYRounded;
                 }
+            }
+        }
+
+        // Store results in float32 coordinate maps (relative to source buffer).
+        //
+        // NOTE: Coordinate precision limitation.  Source coordinates are
+        // computed in double precision on CPU, then truncated to float32 for
+        // the GPU coordinate maps.  For large-offset coordinate systems
+        // (e.g., UTM easting ~500000), float32 provides only ~0.03m precision.
+        // The SRC_COORD_PRECISION rounding above mitigates this partially, but
+        // sub-pixel accuracy is fundamentally limited by float32 mantissa bits.
+        // For high-precision warps with large coordinate offsets, the CPU path
+        // should be preferred.
+        const size_t nRowOff = static_cast<size_t>(iDstY) * nDstXSize;
+        for (int iDstX = 0; iDstX < nDstXSize; iDstX++)
+        {
+            if (!abSuccess[iDstX] || std::isnan(adfX[iDstX]) ||
+                std::isnan(adfY[iDstX]))
+            {
+                adfMapX[nRowOff + iDstX] = -1.0f;
+                adfMapY[nRowOff + iDstX] = -1.0f;
+                anSuccess[nRowOff + iDstX] = 0;
+                continue;
+            }
+
+            double dfSrcX = adfX[iDstX] - poWK->nSrcXOff;
+            double dfSrcY = adfY[iDstX] - poWK->nSrcYOff;
+
+            // Retry single-pixel transform for near-boundary coordinates
+            // (within 1 pixel), matching CPU GWKCheckAndComputeSrcOffsets
+            if (dfSrcX < 0 || dfSrcX + 1e-10 >= poWK->nSrcXSize ||
+                dfSrcY < 0 || dfSrcY + 1e-10 >= poWK->nSrcYSize)
+            {
+                if (dfSrcX >= -1 && dfSrcX < poWK->nSrcXSize + 1 &&
+                    dfSrcY >= -1 && dfSrcY < poWK->nSrcYSize + 1)
+                {
+                    double dfRetryX = iDstX + 0.5 + poWK->nDstXOff;
+                    double dfRetryY = iDstY + 0.5 + poWK->nDstYOff;
+                    double dfRetryZ = 0;
+                    int nRetrySuccess = 0;
+                    poWK->pfnTransformer(poWK->pTransformerArg, TRUE, 1,
+                                         &dfRetryX, &dfRetryY, &dfRetryZ,
+                                         &nRetrySuccess);
+                    if (nRetrySuccess)
+                    {
+                        dfSrcX = dfRetryX - poWK->nSrcXOff;
+                        dfSrcY = dfRetryY - poWK->nSrcYOff;
+                    }
+                }
+            }
+
+            // Final bounds check with guard band
+            if (dfSrcX >= -1e-10 &&
+                dfSrcX + 1e-10 < poWK->nSrcXSize &&
+                dfSrcY >= -1e-10 &&
+                dfSrcY + 1e-10 < poWK->nSrcYSize)
+            {
+                dfSrcX = std::max(0.0, std::min(dfSrcX,
+                    static_cast<double>(poWK->nSrcXSize) - 1e-10));
+                dfSrcY = std::max(0.0, std::min(dfSrcY,
+                    static_cast<double>(poWK->nSrcYSize) - 1e-10));
+                adfMapX[nRowOff + iDstX] = static_cast<float>(dfSrcX);
+                adfMapY[nRowOff + iDstX] = static_cast<float>(dfSrcY);
+                anSuccess[nRowOff + iDstX] = 1;
             }
             else
             {
@@ -296,24 +419,72 @@ CPLErr GWKCUDAPerformWarp(GDALWarpKernel *poWK)
     params.pafDstDensity = poWK->pafDstDensity;
 
     /* ----------------------------------------------------------------- */
-    /*  Step 3: Call the GPU plugin                                      */
+    /*  Step 3: Call the GPU plugin in chunks for progress reporting      */
     /* ----------------------------------------------------------------- */
-    int nRet = g_pfnWarp(&params);
-    if (nRet != 0)
-    {
-        CPLError(CE_Warning, CPLE_AppDefined,
-                 "CUDA warp failed (error %d), falling back to CPU", nRet);
-        return CE_Failure;
-    }
 
-    /* ----------------------------------------------------------------- */
-    /*  Step 4: Report progress (per-chunk, not per-scanline)            */
-    /* ----------------------------------------------------------------- */
-    if (!poWK->pfnProgress(poWK->dfProgressBase + poWK->dfProgressScale, "",
-                           poWK->pProgress))
+    // For large images, split into horizontal chunks so that progress
+    // callbacks fire between chunks instead of jumping 0% -> 100%.
+    // Chunk height of 512 scanlines is a good balance between GPU
+    // efficiency and progress granularity.
+    const int nChunkHeight = std::max(
+        1,
+        std::min(nDstYSize,
+                 atoi(CPLGetConfigOption("GDAL_CUDA_CHUNK_HEIGHT", "512"))));
+
+    const int nChunks = (nDstYSize + nChunkHeight - 1) / nChunkHeight;
+
+    for (int iChunk = 0; iChunk < nChunks; iChunk++)
     {
-        CPLError(CE_Failure, CPLE_UserInterrupt, "User terminated");
-        return CE_Failure;
+        const int nChunkY0 = iChunk * nChunkHeight;
+        const int nThisChunkH =
+            std::min(nChunkHeight, nDstYSize - nChunkY0);
+        const size_t nChunkOff =
+            static_cast<size_t>(nChunkY0) * nDstXSize;
+
+        // Build per-chunk params pointing into the full arrays
+        GDALCUDAWarpParams chunkParams = params;
+        chunkParams.nDstYSize = nThisChunkH;
+        chunkParams.pafDstToSrcX = adfMapX.data() + nChunkOff;
+        chunkParams.pafDstToSrcY = adfMapY.data() + nChunkOff;
+        chunkParams.panSuccess = anSuccess.data() + nChunkOff;
+
+        // Build per-chunk destination band pointers
+        const size_t nBPP = GDALGetDataTypeSizeBytes(poWK->eWorkingDataType);
+        std::vector<void *> aChunkDstBands(poWK->nBands);
+        for (int iBand = 0; iBand < poWK->nBands; iBand++)
+        {
+            aChunkDstBands[iBand] =
+                static_cast<GByte *>(
+                    reinterpret_cast<void *>(poWK->papabyDstImage[iBand])) +
+                nChunkOff * nBPP;
+        }
+        chunkParams.papDstBands =
+            reinterpret_cast<void *const *>(aChunkDstBands.data());
+
+        if (chunkParams.pafDstDensity)
+            chunkParams.pafDstDensity = poWK->pafDstDensity + nChunkOff;
+
+        int nRet = g_pfnWarp(&chunkParams);
+        if (nRet != 0)
+        {
+            CPLError(CE_Warning, CPLE_AppDefined,
+                     "CUDA warp failed (error %d) on chunk %d/%d, "
+                     "falling back to CPU",
+                     nRet, iChunk + 1, nChunks);
+            return CE_Failure;
+        }
+
+        // Report per-chunk progress
+        const double dfChunkProgress =
+            static_cast<double>(iChunk + 1) / nChunks;
+        if (!poWK->pfnProgress(
+                poWK->dfProgressBase +
+                    poWK->dfProgressScale * dfChunkProgress,
+                "", poWK->pProgress))
+        {
+            CPLError(CE_Failure, CPLE_UserInterrupt, "User terminated");
+            return CE_Failure;
+        }
     }
 
     return CE_None;

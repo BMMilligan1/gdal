@@ -41,9 +41,9 @@ include(CheckCompilerMachineOption)
 include(CheckCompilerSIMDFeature)
 
 option(GDAL_BUILD_CUDA "Build the CUDA GPU acceleration plugin (libgdal_cuda)" OFF)
-option(GDAL_USE_CUDA_DISPATCH "Enable CUDA dispatch in warp kernel (requires libgdal_cuda at runtime)" OFF)
+option(GDAL_USE_CUDA_DISPATCH "Enable CUDA dispatch in warp, grid IDW, and DEM processing (requires libgdal_cuda at runtime)" OFF)
 if (GDAL_BUILD_CUDA)
-  set(GDAL_USE_CUDA_DISPATCH ON CACHE BOOL "Enable CUDA dispatch" FORCE)
+  set(GDAL_USE_CUDA_DISPATCH ON)
 endif ()
 
 option(USE_PRECOMPILED_HEADERS "Use precompiled headers (does not work with MSVC)" OFF)

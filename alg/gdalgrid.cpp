@@ -38,6 +38,10 @@
 #include "gdal.h"
 #include "gdal_thread_pool.h"
 
+#ifdef HAVE_CUDA_DISPATCH
+#include "gdalgrid_cuda.h"
+#endif
+
 constexpr double TO_RADIANS = M_PI / 180.0;
 
 /************************************************************************/
@@ -3634,6 +3638,25 @@ CPLErr GDALGridContextProcess(GDALGridContext *psContext, double dfXMin,
     sJob.pbStop = &bStop;
     sJob.hCond = nullptr;
     sJob.hCondMutex = nullptr;
+
+    /* ----------------------------------------------------------------- */
+    /*  CUDA GPU dispatch -- try GPU path for IDW power=2 no search.   */
+    /*  Falls back to CPU if CUDA is unavailable or fails.             */
+    /* ----------------------------------------------------------------- */
+#ifdef HAVE_CUDA_DISPATCH
+    if (GDALGridCUDAIsAvailable(psContext->eAlgorithm, psContext->poOptions,
+                                psContext->nPoints, nXSize, nYSize))
+    {
+        CPLErr eResult = GDALGridCUDAPerformIDW(
+            psContext->poOptions, psContext->nPoints, psContext->padfX,
+            psContext->padfY, psContext->padfZ, dfXMin, dfYMin, dfDeltaX,
+            dfDeltaY, nXSize, nYSize, eType, pData, pfnProgress, pProgressArg);
+        if (eResult == CE_None)
+            return CE_None;
+        // Fall through to CPU path on failure
+        CPLDebug("GDAL_GRID", "CUDA grid IDW failed, using CPU fallback");
+    }
+#endif
 
     if (psContext->poWorkerThreadPool == nullptr)
     {

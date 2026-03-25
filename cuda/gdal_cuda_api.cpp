@@ -34,7 +34,7 @@ extern "C" GDAL_CUDA_EXPORT int
 GDALCUDAPluginProbe(GDALCUDAPluginInfo *pInfo)
 {
     if (!pInfo)
-        return 1;
+        return GDAL_CUDA_ERR_INVALID_PARAM;
 
     // Read device index from environment
     int nDevice = 0;
@@ -46,19 +46,19 @@ GDALCUDAPluginProbe(GDALCUDAPluginInfo *pInfo)
     if (!GDALCUDADeviceInit(nDevice))
     {
         memset(pInfo, 0, sizeof(*pInfo));
-        return 1; // No CUDA device
+        return GDAL_CUDA_ERR_INVALID_PARAM; // No CUDA device
     }
 
     const GDALCUDAPluginInfo *pInternal = GDALCUDAGetInfo();
     if (!pInternal)
-        return 1;
+        return GDAL_CUDA_ERR_INVALID_PARAM;
 
     // ABI version check
     memcpy(pInfo, pInternal, sizeof(*pInfo));
     if (pInfo->nABIVersion != GDAL_CUDA_ABI_VERSION)
-        return 2; // ABI mismatch
+        return GDAL_CUDA_ERR_ABI_MISMATCH;
 
-    return 0;
+    return GDAL_CUDA_ERR_NONE;
 }
 
 /* -------------------------------------------------------------------- */

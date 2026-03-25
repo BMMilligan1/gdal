@@ -98,7 +98,7 @@ elseif (GDAL_USE_QHULL)
 endif ()
 
 if (GDAL_USE_CUDA_DISPATCH)
-  target_sources(alg PRIVATE gdalwarpkernel_cuda.cpp)
+  target_sources(alg PRIVATE gdalwarpkernel_cuda.cpp gdalgrid_cuda.cpp gdaldem_cuda.cpp)
   target_compile_definitions(alg PRIVATE -DHAVE_CUDA_DISPATCH)
   target_include_directories(alg PRIVATE ${PROJECT_SOURCE_DIR}/cuda)
 endif ()

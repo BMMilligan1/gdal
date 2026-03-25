@@ -57,23 +57,18 @@ static void *sGetSym(void *lib, const char *sym)
 typedef int cudaError_t;
 typedef void *cudaStream_t;
 
-struct cudaDeviceProp
-{
-    char name[256];
-    size_t totalGlobalMem;
-    int major;
-    int minor;
-    // padding to match real struct size -- we only read the above fields
-    char _pad[4096];
-};
-
 #define cudaSuccess 0
+
+// cudaDeviceAttr enum values for cudaDeviceGetAttribute
+#define cudaDevAttrComputeCapabilityMajor 75
+#define cudaDevAttrComputeCapabilityMinor 76
 
 // Function pointer types
 typedef cudaError_t (*pfnCudaGetDeviceCount)(int *);
 typedef cudaError_t (*pfnCudaSetDevice)(int);
-typedef cudaError_t (*pfnCudaGetDeviceProperties)(cudaDeviceProp *, int);
+typedef cudaError_t (*pfnCudaDeviceGetAttribute)(int *, int, int);
 typedef cudaError_t (*pfnCudaDriverGetVersion)(int *);
+typedef cudaError_t (*pfnCudaMemGetInfo)(size_t *, size_t *);
 typedef cudaError_t (*pfnCudaMalloc)(void **, size_t);
 typedef cudaError_t (*pfnCudaFree)(void *);
 typedef cudaError_t (*pfnCudaMallocHost)(void **, size_t);
@@ -86,6 +81,11 @@ typedef cudaError_t (*pfnCudaStreamDestroy)(cudaStream_t);
 typedef cudaError_t (*pfnCudaStreamSynchronize)(cudaStream_t);
 typedef cudaError_t (*pfnCudaDeviceSynchronize)();
 
+// cudaGetDeviceProperties uses an opaque buffer -- we only extract the
+// device name (first 256 bytes) via a large buffer to avoid struct layout
+// dependency on CUDA version.
+typedef cudaError_t (*pfnCudaGetDeviceProperties)(void *, int);
+
 // cudaMemcpyKind enum values
 #define CUDA_MEMCPY_HOST_TO_DEVICE 1
 #define CUDA_MEMCPY_DEVICE_TO_HOST 2
@@ -95,8 +95,10 @@ struct CUDADispatch
     void *hLib = nullptr;
     pfnCudaGetDeviceCount GetDeviceCount = nullptr;
     pfnCudaSetDevice SetDevice = nullptr;
+    pfnCudaDeviceGetAttribute DeviceGetAttribute = nullptr;
     pfnCudaGetDeviceProperties GetDeviceProperties = nullptr;
     pfnCudaDriverGetVersion DriverGetVersion = nullptr;
+    pfnCudaMemGetInfo MemGetInfo = nullptr;
     pfnCudaMalloc Malloc = nullptr;
     pfnCudaFree Free = nullptr;
     pfnCudaMallocHost MallocHost = nullptr;
@@ -142,6 +144,15 @@ bool GDALCUDADeviceInit(int nDeviceIndex)
         return g_bInitSucceeded;
     g_bInitAttempted = true;
 
+    // Allow device override via environment variable
+    const char *pszDevice = getenv("GDAL_CUDA_DEVICE");
+    if (pszDevice)
+    {
+        int nEnvDevice = atoi(pszDevice);
+        if (nEnvDevice >= 0)
+            nDeviceIndex = nEnvDevice;
+    }
+
     // Try to load CUDA runtime
     g_cuda.hLib = sLoadLib(CUDA_LIB_NAME);
     if (!g_cuda.hLib)
@@ -158,11 +169,11 @@ bool GDALCUDADeviceInit(int nDeviceIndex)
     bool ok = true;
     ok &= sLoadSym(g_cuda.hLib, g_cuda.GetDeviceCount, "cudaGetDeviceCount");
     ok &= sLoadSym(g_cuda.hLib, g_cuda.SetDevice, "cudaSetDevice");
-    ok &=
-        sLoadSym(g_cuda.hLib, g_cuda.GetDeviceProperties,
-                 "cudaGetDeviceProperties");
+    ok &= sLoadSym(g_cuda.hLib, g_cuda.DeviceGetAttribute,
+                   "cudaDeviceGetAttribute");
     ok &=
         sLoadSym(g_cuda.hLib, g_cuda.DriverGetVersion, "cudaDriverGetVersion");
+    ok &= sLoadSym(g_cuda.hLib, g_cuda.MemGetInfo, "cudaMemGetInfo");
     ok &= sLoadSym(g_cuda.hLib, g_cuda.Malloc, "cudaMalloc");
     ok &= sLoadSym(g_cuda.hLib, g_cuda.Free, "cudaFree");
     ok &= sLoadSym(g_cuda.hLib, g_cuda.MallocHost, "cudaMallocHost");
@@ -175,6 +186,9 @@ bool GDALCUDADeviceInit(int nDeviceIndex)
                    "cudaStreamSynchronize");
     ok &= sLoadSym(g_cuda.hLib, g_cuda.DeviceSynchronize,
                    "cudaDeviceSynchronize");
+    // GetDeviceProperties is optional -- only used for device name
+    sLoadSym(g_cuda.hLib, g_cuda.GetDeviceProperties,
+             "cudaGetDeviceProperties");
     if (!ok)
         return false;
 
@@ -189,20 +203,43 @@ bool GDALCUDADeviceInit(int nDeviceIndex)
     if (g_cuda.SetDevice(nDeviceIndex) != cudaSuccess)
         return false;
 
-    cudaDeviceProp prop;
-    memset(&prop, 0, sizeof(prop));
-    if (g_cuda.GetDeviceProperties(&prop, nDeviceIndex) != cudaSuccess)
-        return false;
-
-    // Fill info struct
+    // Fill info struct using stable attribute-based queries (no struct layout
+    // dependency on CUDA version)
     memset(&g_info, 0, sizeof(g_info));
     g_info.nABIVersion = GDAL_CUDA_ABI_VERSION;
-    g_cuda.DriverGetVersion(&g_info.nCUDADriverVersion);
+    if (g_cuda.DriverGetVersion(&g_info.nCUDADriverVersion) != cudaSuccess)
+        g_info.nCUDADriverVersion = 0;
     g_info.nDeviceCount = nCount;
-    strncpy(g_info.szDeviceName, prop.name, sizeof(g_info.szDeviceName) - 1);
-    g_info.nTotalMem = prop.totalGlobalMem;
-    g_info.nComputeMajor = prop.major;
-    g_info.nComputeMinor = prop.minor;
+
+    // Query compute capability via cudaDeviceGetAttribute (stable ABI)
+    int nMajor = 0, nMinor = 0;
+    if (g_cuda.DeviceGetAttribute(&nMajor, cudaDevAttrComputeCapabilityMajor,
+                                  nDeviceIndex) != cudaSuccess ||
+        g_cuda.DeviceGetAttribute(&nMinor, cudaDevAttrComputeCapabilityMinor,
+                                  nDeviceIndex) != cudaSuccess)
+        return false;
+    g_info.nComputeMajor = nMajor;
+    g_info.nComputeMinor = nMinor;
+
+    // Query total memory via cudaMemGetInfo (stable ABI)
+    size_t nFreeMem = 0, nTotalMem = 0;
+    if (g_cuda.MemGetInfo(&nFreeMem, &nTotalMem) != cudaSuccess)
+        return false;
+    g_info.nTotalMem = nTotalMem;
+
+    // Extract device name from cudaGetDeviceProperties using an opaque buffer.
+    // The name field is always at offset 0 (first 256 bytes) across CUDA versions.
+    if (g_cuda.GetDeviceProperties)
+    {
+        char propBuf[8192];
+        memset(propBuf, 0, sizeof(propBuf));
+        if (g_cuda.GetDeviceProperties(propBuf, nDeviceIndex) == cudaSuccess)
+        {
+            strncpy(g_info.szDeviceName, propBuf,
+                    sizeof(g_info.szDeviceName) - 1);
+            g_info.szDeviceName[sizeof(g_info.szDeviceName) - 1] = '\0';
+        }
+    }
 
     g_bInitSucceeded = true;
     return true;
@@ -274,4 +311,47 @@ int GDALCUDADeviceSynchronize()
     if (!g_cuda.DeviceSynchronize)
         return -1;
     return g_cuda.DeviceSynchronize();
+}
+
+/* -------------------------------------------------------------------- */
+/*                     CUDA Stream Helpers                              */
+/* -------------------------------------------------------------------- */
+
+void *GDALCUDAStreamCreate()
+{
+    cudaStream_t stream = nullptr;
+    if (g_cuda.StreamCreate && g_cuda.StreamCreate(&stream) == cudaSuccess)
+        return stream;
+    return nullptr;
+}
+
+void GDALCUDAStreamDestroy(void *stream)
+{
+    if (g_cuda.StreamDestroy && stream)
+        g_cuda.StreamDestroy(static_cast<cudaStream_t>(stream));
+}
+
+int GDALCUDAStreamSynchronize(void *stream)
+{
+    if (!g_cuda.StreamSynchronize)
+        return -1;
+    return g_cuda.StreamSynchronize(static_cast<cudaStream_t>(stream));
+}
+
+int GDALCUDAMemcpyHtoDAsync(void *dst, const void *src, size_t nBytes,
+                             void *stream)
+{
+    if (!g_cuda.MemcpyAsync)
+        return -1;
+    return g_cuda.MemcpyAsync(dst, src, nBytes, CUDA_MEMCPY_HOST_TO_DEVICE,
+                              static_cast<cudaStream_t>(stream));
+}
+
+int GDALCUDAMemcpyDtoHAsync(void *dst, const void *src, size_t nBytes,
+                             void *stream)
+{
+    if (!g_cuda.MemcpyAsync)
+        return -1;
+    return g_cuda.MemcpyAsync(dst, src, nBytes, CUDA_MEMCPY_DEVICE_TO_HOST,
+                              static_cast<cudaStream_t>(stream));
 }

@@ -106,6 +106,10 @@
 #include "gdal_priv.h"
 #include "vrtdataset.h"
 
+#ifdef HAVE_CUDA_DISPATCH
+#include "gdaldem_cuda.h"
+#endif
+
 #if defined(__x86_64__) || defined(_M_X64)
 #define HAVE_16_SSE_REG
 #include "emmintrin.h"
@@ -4134,6 +4138,66 @@ GDALDatasetH GDALDEMProcessing(const char *pszDest, GDALDatasetH hSrcDataset,
         if (bDstHasNoData)
             GDALSetRasterNoDataValue(hDstBand, dfDstNoDataValue);
 
+        /* ------------------------------------------------------------ */
+        /*  CUDA GPU dispatch -- try GPU path for supported DEM modes.  */
+        /*  Only standard Horn's method hillshade/slope/aspect on       */
+        /*  Float32 input with non-edge computation is supported.       */
+        /*  Falls back to CPU if CUDA is unavailable or fails.          */
+        /* ------------------------------------------------------------ */
+        bool bUsedCUDA = false;
+        CPL_IGNORE_RET_VAL(bUsedCUDA);
+#ifdef HAVE_CUDA_DISPATCH
+        if (GDALDEMCUDAIsAvailable(nXSize, nYSize) &&
+            psOptions->eGradientAlg == GradientAlg::HORN &&
+            !psOptions->bComputeAtEdges &&
+            (eUtilityMode == HILL_SHADE || eUtilityMode == SLOPE ||
+             eUtilityMode == ASPECT))
+        {
+            // Only standard hillshade (not combined, Igor, multidirectional)
+            bool bCUDAEligible =
+                (eUtilityMode != HILL_SHADE) ||
+                (!psOptions->bCombined && !psOptions->bIgor &&
+                 !psOptions->bMultiDirectional);
+
+            if (bCUDAEligible)
+            {
+                GDALDEMCUDAMode eCUDAMode;
+                double dfCellSizeX =
+                    adfGeoTransform[1] * psOptions->xscale;
+                double dfCellSizeY =
+                    std::fabs(adfGeoTransform[5]) * psOptions->yscale;
+                int bAngleAsAzimuth = psOptions->bAngleAsAzimuth ? 1 : 0;
+                int nSlopeFormat =
+                    psOptions->bSlopeFormatUseDegrees ? 1 : 0;
+                float fDstNoData =
+                    static_cast<float>(dfDstNoDataValue);
+
+                if (eUtilityMode == HILL_SHADE)
+                    eCUDAMode = GDALDEM_CUDA_HILLSHADE;
+                else if (eUtilityMode == SLOPE)
+                    eCUDAMode = GDALDEM_CUDA_SLOPE;
+                else
+                    eCUDAMode = GDALDEM_CUDA_ASPECT;
+
+                CPLErr eResult = GDALDEMCUDAProcess(
+                    hSrcBand, hDstBand, eCUDAMode, dfCellSizeX, dfCellSizeY,
+                    psOptions->alt, psOptions->az, psOptions->z,
+                    bAngleAsAzimuth, nSlopeFormat, fDstNoData,
+                    pfnProgress, pProgressData);
+                if (eResult == CE_None)
+                {
+                    bUsedCUDA = true;
+                }
+                else
+                {
+                    CPLDebug("GDALDEM",
+                             "CUDA DEM failed, using CPU fallback");
+                }
+            }
+        }
+        if (!bUsedCUDA)
+#endif
+        {
         if (eSrcDT == GDT_UInt8 || eSrcDT == GDT_Int16 || eSrcDT == GDT_UInt16)
         {
             GDALGeneric3x3Processing<GInt32>(
@@ -4147,6 +4211,7 @@ GDALDatasetH GDALDEMProcessing(const char *pszDest, GDALDatasetH hSrcDataset,
                 hSrcBand, hDstBand, pfnAlgFloat, pfnAlgFloat_multisample,
                 std::move(pData), psOptions->bComputeAtEdges, pfnProgress,
                 pProgressData);
+        }
         }
     }
 

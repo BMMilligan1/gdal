@@ -193,13 +193,31 @@ typedef struct
     double dfAzimuth;
     /** Z factor (vertical exaggeration) */
     double dfZFactor;
+    /** If non-zero, convert aspect from math convention to compass azimuth */
+    int bAngleAsAzimuth;
+    /** Slope output format: 1 = degrees, 0 = percent */
+    int nSlopeFormat;
+    /** Nodata value for flat areas in aspect output (typically -9999) */
+    float fDstNoDataValue;
 } GDALCUDADEMParams;
 
 /************************************************************************/
 /*                        Plugin entry points                           */
 /************************************************************************/
 
-/** All functions return 0 on success, non-zero on error. */
+/** Error codes returned by plugin functions. */
+typedef enum
+{
+    GDAL_CUDA_ERR_NONE = 0,           /* Success */
+    GDAL_CUDA_ERR_INVALID_PARAM = 1,  /* NULL params or device not available */
+    GDAL_CUDA_ERR_ALLOC = 2,          /* GPU or host memory allocation failed */
+    GDAL_CUDA_ERR_MEMCPY = 3,         /* Host/device memory transfer failed */
+    GDAL_CUDA_ERR_KERNEL = 4,         /* Kernel launch or execution error */
+    GDAL_CUDA_ERR_DOWNLOAD = 5,       /* Device-to-host download failed */
+    GDAL_CUDA_ERR_ABI_MISMATCH = 6    /* Plugin ABI version mismatch */
+} GDALCUDAError;
+
+/** All functions return GDAL_CUDA_ERR_NONE (0) on success, non-zero on error. */
 
 /**
  * Probe the plugin: check ABI version, query CUDA device.
@@ -239,6 +257,8 @@ typedef int (*GDALCUDADEMProcessFn)(const GDALCUDADEMParams *pParams);
 /** Default plugin library name */
 #ifdef _WIN32
 #define GDAL_CUDA_PLUGIN_NAME "gdal_cuda.dll"
+#elif defined(__APPLE__)
+#define GDAL_CUDA_PLUGIN_NAME "libgdal_cuda.dylib"
 #else
 #define GDAL_CUDA_PLUGIN_NAME "libgdal_cuda.so"
 #endif
